@@ -1,0 +1,12 @@
+{
+  "name": "Multitopf-Kaskaden-Planer",
+  "short_name": "Vorsorge-Planer",
+  "description": "AHV, Pensionskasse und 3 Vorsorge-Töpfe mit individuellen Aufbau- & Entnahmeplänen",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a",
+  "icons": []
+}

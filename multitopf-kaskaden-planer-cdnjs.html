@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multitopf-Kaskaden-Planer & Budget-Rechner (Schweiz)</title>
+    <!-- React & ReactDOM -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js" crossorigin></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+    <!-- Babel for browser JSX compilation -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.25.0/babel.min.js"></script>
+    <!-- Chart.js for the cascade chart (robust, no React-version coupling) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.5.0/chart.umd.js"></script>
+    <!-- jsPDF for the PDF export (text-based, kein html2canvas -> keine oklch()-Farbprobleme mit Tailwind v4) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <!-- Tailwind CSS v4 via script CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tailwindcss-browser/4.3.1/index.global.min.js"></script>
+    <style>
+        body {
+            background-color: #f8fafc;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        input[type="range"] { accent-color: #1e293b; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-presets="react">
+        const POT_COLORS = {
+            pot1: '#10b981', // emerald / grün
+            pot2: '#ec4899', // pink
+            pot3: '#3b82f6'  // blau
+        };
+
+        // ---------- AHV Skala 44 (2026) ----------
+        function calculateAhvPension2026(averageSalary) {
+            const MIN_PENSION = 1260;
+            const MAX_PENSION = 2520;
+            const LOWER_BOUND = 18900;
+            const UPPER_BOUND = 90720;
+
+            if (averageSalary <= LOWER_BOUND) return MIN_PENSION;
+            if (averageSalary >= UPPER_BOUND) return MAX_PENSION;
+
+            const pension = MIN_PENSION + (averageSalary - LOWER_BOUND) * ((MAX_PENSION - MIN_PENSION) / (UPPER_BOUND - LOWER_BOUND));
+            return Math.round(pension);
+        }
+
+        // ---------- BVG / Pensionskasse - gesetzliches Minimum (vereinfacht, Werte 2026) ----------
+        function getBvgAgeRate(age) {
+            if (age < 25) return 0;
+            if (age <= 34) return 0.07;
+            if (age <= 44) return 0.10;
+            if (age <= 54) return 0.15;
+            return 0.18;
+        }
+
+        function computeCoordinatedSalary(annualSalary) {
+            const ENTRY_THRESHOLD = 22680;
+            const COORDINATION_DEDUCTION = 26460;
+            const MIN_COORDINATED = 3780;
+            const MAX_INSURED_SALARY = 90720;
+            const MAX_COORDINATED = 64260;
+
+            if (annualSalary < ENTRY_THRESHOLD) return 0;
+            const cappedSalary = Math.min(annualSalary, MAX_INSURED_SALARY);
+            const coordinated = cappedSalary - COORDINATION_DEDUCTION;
+            return Math.min(Math.max(coordinated, MIN_COORDINATED), MAX_COORDINATED);
+        }
+
+        function calculatePkLegalMinimum({ startAge, ageTagX, currentCapital, annualSalary, interestRate, umwandlungssatz }) {
+            let capital = currentCapital;
+            for (let age = startAge; age < ageTagX; age++) {
+                const rate = getBvgAgeRate(age);
+                const coordinatedSalary = computeCoordinatedSalary(annualSalary);
+                const contribution = coordinatedSalary * rate;
+                capital = capital * (1 + interestRate / 100) + contribution;
+            }
+            const monthlyPension = (capital * (umwandlungssatz / 100)) / 12;
+            return { finalCapital: Math.round(capital), monthlyPension: Math.round(monthlyPension) };
+        }
+
+        // ---------- Kern-Engine: Kaskaden-Berechnung für Topf 1-3 ----------
+        function calculateCascadeScenario(inputs) {
+            const { startAge, maxAge, ageTagX, inflationRate, averageAhvSalary, budget, pot1, pot2, pot3, pkMonthlyPension } = inputs;
+
+            const totalYears = maxAge - startAge;
+            const inflationDecimal = inflationRate / 100;
+            const baseMonthlyBudget = budget.housing + budget.livingCosts + budget.healthInsurance + budget.leisureTravel + budget.taxesEstimate;
+
+            let balance1 = pot1.initialCapital;
+            let balance2 = pot2.initialCapital;
+            let balance3 = pot3.initialCapital;
+
+            let pot1Exhausted = false;
+            let pot2Exhausted = false;
+            let pot3TaxApplied = false;
+
+            const expectedAhvPension = calculateAhvPension2026(averageAhvSalary);
+            const netMonthlyRate = (grossRate) => (grossRate / 100) / 12;
+
+            const projection = [];
+            projection.push({
+                age: startAge, year: 0, isPastTagX: false,
+                pot1Balance: Math.round(balance1), pot2Balance: Math.round(balance2), pot3Balance: Math.round(balance3),
+                totalNominalValue: Math.round(balance1 + balance2 + balance3),
+                totalRealValue: Math.round(balance1 + balance2 + balance3),
+                monthlyAhvPension: 0, monthlyPkPension: 0, monthlyPotPayout: 0, totalMonthlyIncome: 0,
+                nominalTargetBudget: 0, budgetSurplusDeficit: 0, coverageRatio: 0,
+                pot1InPayout: false, pot2InPayout: false, pot3InPayout: false
+            });
+
+            for (let year = 1; year <= totalYears; year++) {
+                const currentAge = startAge + year;
+
+                const pot1Payout = currentAge > pot1.withdrawalStartAge;
+                const pot2Payout = (currentAge > pot2.withdrawalStartAge) || pot1Exhausted;
+                const pot3Payout = (currentAge > pot3.withdrawalStartAge) || pot2Exhausted;
+
+                if (pot3Payout && !pot3TaxApplied) {
+                    balance3 = balance3 * (1 - pot3.taxRate / 100);
+                    pot3TaxApplied = true;
+                }
+
+                let yearlyPayoutSum = 0;
+
+                for (let month = 1; month <= 12; month++) {
+                    // Topf 1
+                    if (!pot1Payout) {
+                        balance1 = balance1 * (1 + netMonthlyRate(pot1.interestRateAccumulation)) + pot1.monthlySavings;
+                    } else if (!pot1Exhausted) {
+                        balance1 = balance1 * (1 + netMonthlyRate(pot1.interestRatePayout));
+                        const payout = Math.min(balance1, pot1.monthlyPayout);
+                        balance1 -= payout;
+                        yearlyPayoutSum += payout;
+                        if (balance1 <= 0) { balance1 = 0; pot1Exhausted = true; }
+                    }
+
+                    // Topf 2
+                    if (!pot2Payout) {
+                        balance2 = balance2 * (1 + netMonthlyRate(pot2.interestRateAccumulation)) + pot2.monthlySavings;
+                    } else if (!pot2Exhausted) {
+                        balance2 = balance2 * (1 + netMonthlyRate(pot2.interestRatePayout));
+                        const payout = Math.min(balance2, pot2.monthlyPayout);
+                        balance2 -= payout;
+                        yearlyPayoutSum += payout;
+                        if (balance2 <= 0) { balance2 = 0; pot2Exhausted = true; }
+                    }
+
+                    // Topf 3
+                    if (!pot3Payout) {
+                        balance3 = balance3 * (1 + netMonthlyRate(pot3.interestRateAccumulation)) + pot3.monthlySavings;
+                    } else {
+                        balance3 = balance3 * (1 + netMonthlyRate(pot3.interestRatePayout));
+                        const payout = Math.min(Math.max(balance3, 0), pot3.monthlyPayout);
+                        balance3 -= payout;
+                        yearlyPayoutSum += payout;
+                        if (balance3 <= 0) balance3 = 0;
+                    }
+                }
+
+                const totalNominal = balance1 + balance2 + balance3;
+                const totalReal = totalNominal / Math.pow(1 + inflationDecimal, year);
+                const monthlyPotPayout = Math.round(yearlyPayoutSum / 12);
+                const monthlyAhvPension = currentAge > ageTagX ? expectedAhvPension : 0;
+                const monthlyPkPensionValue = currentAge > ageTagX ? Math.round(pkMonthlyPension) : 0;
+                const totalMonthlyIncome = monthlyPotPayout + monthlyAhvPension + monthlyPkPensionValue;
+                const nominalTargetBudget = currentAge > ageTagX ? Math.round(baseMonthlyBudget * Math.pow(1 + inflationDecimal, year)) : 0;
+                const budgetSurplusDeficit = currentAge > ageTagX ? totalMonthlyIncome - nominalTargetBudget : 0;
+                const coverageRatio = nominalTargetBudget > 0 ? Math.round((totalMonthlyIncome / nominalTargetBudget) * 100) : 0;
+
+                projection.push({
+                    age: currentAge, year, isPastTagX: currentAge > ageTagX,
+                    pot1Balance: Math.round(balance1), pot2Balance: Math.round(balance2), pot3Balance: Math.round(balance3),
+                    totalNominalValue: Math.round(totalNominal), totalRealValue: Math.round(totalReal),
+                    monthlyAhvPension, monthlyPkPension: monthlyPkPensionValue, monthlyPotPayout, totalMonthlyIncome,
+                    nominalTargetBudget, budgetSurplusDeficit, coverageRatio,
+                    pot1InPayout: pot1Payout, pot2InPayout: pot2Payout, pot3InPayout: pot3Payout
+                });
+            }
+
+            return projection;
+        }
+
+        const formatCurrency = (value) => new Intl.NumberFormat('de-CH', { style: 'currency', currency: 'CHF', maximumFractionDigits: 0 }).format(value);
+
+        // ---------- Budget Status Karte ----------
+        const BudgetStatusCard = ({ data, ageTagX }) => {
+            const retirementYearData = data.find(d => d.age === ageTagX + 1);
+            if (!retirementYearData) return null;
+
+            const { totalMonthlyIncome, nominalTargetBudget, budgetSurplusDeficit, coverageRatio, monthlyAhvPension, monthlyPkPension } = retirementYearData;
+
+            let statusColor = "bg-emerald-50 border-emerald-200 text-emerald-800";
+            let badgeColor = "bg-emerald-600 text-white";
+            let statusText = "Perfekt gedeckt! Dein Vermögen, die AHV und die PK finanzieren deinen Lebensstandard mühelos.";
+
+            if (coverageRatio < 100 && coverageRatio >= 85) {
+                statusColor = "bg-amber-50 border-amber-200 text-amber-800";
+                badgeColor = "bg-amber-500 text-white";
+                statusText = "Leichte Unterdeckung im Alter. Erhöhe deine Sparraten oder passe das Wunschbudget minimal an.";
+            } else if (coverageRatio < 85) {
+                statusColor = "bg-rose-50 border-rose-200 text-rose-800";
+                badgeColor = "bg-rose-600 text-white";
+                statusText = "Vorsorgelücke erkannt! Deine Entnahmekaskade, AHV und PK reichen für diesen Lebensstil nicht aus.";
+            }
+
+            return (
+                <div className={`p-5 rounded-xl border shadow-xs ${statusColor}`}>
+                    <div className="flex justify-between items-start mb-2">
+                        <div>
+                            <span className="text-xs font-bold uppercase tracking-wider opacity-75">Finanzierungs-Check bei Pensionierung (Alter {ageTagX + 1})</span>
+                            <h2 className="text-xl font-black mt-0.5">
+                                {budgetSurplusDeficit >= 0
+                                  ? `Überschuss: +${formatCurrency(budgetSurplusDeficit)} / Monat`
+                                  : `Fehlbetrag: ${formatCurrency(budgetSurplusDeficit)} / Monat`
+                                }
+                            </h2>
+                        </div>
+                        <div className={`px-3 py-1 rounded-full text-xs font-bold shadow-xs ${badgeColor}`}>
+                            {coverageRatio}% Deckung
+                        </div>
+                    </div>
+                    <p className="text-xs mb-4 opacity-90">{statusText}</p>
+
+                    <div className="grid grid-cols-4 gap-2 text-center bg-white/70 p-3 rounded-lg text-slate-900 border border-black/5">
+                        <div>
+                            <p className="text-[10px] text-slate-500 font-medium">Einkommen</p>
+                            <p className="text-sm font-bold text-emerald-600">+{formatCurrency(totalMonthlyIncome)}</p>
+                        </div>
+                        <div className="border-l border-slate-200">
+                            <p className="text-[10px] text-slate-500 font-medium">Wunschbudget</p>
+                            <p className="text-sm font-bold text-slate-700">{formatCurrency(nominalTargetBudget)}</p>
+                        </div>
+                        <div className="border-l border-slate-200">
+                            <p className="text-[10px] text-slate-500 font-medium">AHV-Rente</p>
+                            <p className="text-sm font-bold text-blue-600">{formatCurrency(monthlyAhvPension)}</p>
+                        </div>
+                        <div className="border-l border-slate-200">
+                            <p className="text-[10px] text-slate-500 font-medium">PK-Rente</p>
+                            <p className="text-sm font-bold text-indigo-600">{formatCurrency(monthlyPkPension)}</p>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ---------- Budget Planer ----------
+        const BudgetPlanner = ({ budget, onChange }) => {
+            const totalBudget = budget.housing + budget.livingCosts + budget.healthInsurance + budget.leisureTravel + budget.taxesEstimate;
+            const fields = [
+                { key: 'housing', label: 'Wohnen (Miete / Hypothek, NK)', min: 0, max: 4000, step: 50 },
+                { key: 'livingCosts', label: 'Lebenshaltung (Essen, Auto, Alltag)', min: 0, max: 3000, step: 50 },
+                { key: 'healthInsurance', label: 'Gesundheit (Krankenkasse & Arzt)', min: 100, max: 1500, step: 20 },
+                { key: 'leisureTravel', label: 'Freizeit, Reisen & Hobbys', min: 0, max: 3000, step: 50 },
+                { key: 'taxesEstimate', label: 'Geschätzte Steuern im Alter', min: 0, max: 2000, step: 50 },
+            ];
+
+            return (
+                <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200">
+                    <div className="flex justify-between items-center mb-4 border-b border-slate-100 pb-3">
+                        <div>
+                            <h3 className="text-sm font-bold text-slate-900">Gewünschter Lebensstandard</h3>
+                            <p className="text-[11px] text-slate-400">Monatliche Ausgaben (in heutiger Kaufkraft)</p>
+                        </div>
+                        <div className="text-right">
+                            <span className="text-lg font-black text-slate-900">{formatCurrency(totalBudget)}</span>
+                            <span className="text-[10px] text-slate-400 block">/ Monat</span>
+                        </div>
+                    </div>
+                    <div className="space-y-3.5">
+                        {fields.map((f) => (
+                            <div key={f.key}>
+                                <div className="flex justify-between text-xs mb-1">
+                                    <span className="text-slate-600">{f.label}</span>
+                                    <span className="font-semibold text-slate-900">{formatCurrency(budget[f.key])}</span>
+                                </div>
+                                <input type="range" min={f.min} max={f.max} step={f.step} value={budget[f.key]}
+                                    onChange={(e) => onChange(f.key, Number(e.target.value))}
+                                    className="w-full h-1 bg-slate-100 rounded-lg appearance-none cursor-pointer" />
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+
+        // ---------- Pensionskasse Karte ----------
+        const PensionskasseCard = ({ pk, onModeChange, onManualChange, onCalculatedChange, result }) => {
+            return (
+                <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200 space-y-4">
+                    <div className="border-b border-slate-100 pb-3">
+                        <h3 className="text-sm font-bold text-slate-900">3. Pensionskasse (2. Säule)</h3>
+                        <p className="text-[11px] text-slate-400">Zusätzlich zu AHV und den Töpfen 1-3</p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium">
+                        <button onClick={() => onModeChange('manual')} className={`py-1.5 rounded-md cursor-pointer transition-all ${pk.mode === 'manual' ? 'bg-white shadow-xs font-bold text-slate-900' : 'text-slate-500 hover:text-slate-900'}`}>PK-Auszug (manuell)</button>
+                        <button onClick={() => onModeChange('calculated')} className={`py-1.5 rounded-md cursor-pointer transition-all ${pk.mode === 'calculated' ? 'bg-white shadow-xs font-bold text-slate-900' : 'text-slate-500 hover:text-slate-900'}`}>Gesetzliches Minimum</button>
+                    </div>
+
+                    {pk.mode === 'manual' ? (
+                        <div className="space-y-3">
+                            <div>
+                                <div className="flex justify-between text-xs mb-1">
+                                    <span className="text-slate-600">Prognostiziertes PK-Kapital bei Pensionierung</span>
+                                    <span className="font-semibold text-slate-900">{formatCurrency(pk.manual.projectedCapital)}</span>
+                                </div>
+                                <input type="range" min={0} max={800000} step={5000} value={pk.manual.projectedCapital} onChange={e => onManualChange('projectedCapital', Number(e.target.value))} className="w-full" />
+                                <span className="text-[10px] text-slate-400">Wert von deinem persönlichen Vorsorgeausweis (PK-Auszug)</span>
+                            </div>
+                            <div>
+                                <div className="flex justify-between text-xs mb-1">
+                                    <span className="text-slate-600">Umwandlungssatz</span>
+                                    <span className="font-semibold text-slate-900">{pk.manual.umwandlungssatz}%</span>
+                                </div>
+                                <input type="range" min={4} max={7} step={0.05} value={pk.manual.umwandlungssatz} onChange={e => onManualChange('umwandlungssatz', Number(e.target.value))} className="w-full" />
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="space-y-3">
+                            <div>
+                                <div className="flex justify-between text-xs mb-1">
+                                    <span className="text-slate-600">Aktuelles PK-Guthaben heute</span>
+                                    <span className="font-semibold text-slate-900">{formatCurrency(pk.calculated.currentCapital)}</span>
+                                </div>
+                                <input type="range" min={0} max={500000} step={2500} value={pk.calculated.currentCapital} onChange={e => onCalculatedChange('currentCapital', Number(e.target.value))} className="w-full" />
+                            </div>
+                            <div>
+                                <div className="flex justify-between text-xs mb-1">
+                                    <span className="text-slate-600">Massgebender Jahreslohn (PK)</span>
+                                    <span className="font-semibold text-slate-900">{formatCurrency(pk.calculated.annualSalary)}</span>
+                                </div>
+                                <input type="range" min={0} max={150000} step={1000} value={pk.calculated.annualSalary} onChange={e => onCalculatedChange('annualSalary', Number(e.target.value))} className="w-full" />
+                            </div>
+                            <div className="grid grid-cols-2 gap-4">
+                                <div>
+                                    <div className="flex justify-between text-xs mb-1">
+                                        <span className="text-slate-600">Verzinsung p.a.</span>
+                                        <span className="font-semibold text-slate-900">{pk.calculated.interestRate}%</span>
+                                    </div>
+                                    <input type="range" min={0} max={4} step={0.05} value={pk.calculated.interestRate} onChange={e => onCalculatedChange('interestRate', Number(e.target.value))} className="w-full" />
+                                </div>
+                                <div>
+                                    <div className="flex justify-between text-xs mb-1">
+                                        <span className="text-slate-600">Umwandlungssatz</span>
+                                        <span className="font-semibold text-slate-900">{pk.calculated.umwandlungssatz}%</span>
+                                    </div>
+                                    <input type="range" min={4} max={7} step={0.05} value={pk.calculated.umwandlungssatz} onChange={e => onCalculatedChange('umwandlungssatz', Number(e.target.value))} className="w-full" />
+                                </div>
+                            </div>
+                            <p className="text-[10px] text-slate-400">Vereinfachtes BVG-Obligatorium 2026: Koordinationsabzug CHF 26'460, Altersgutschriften 7/10/15/18%, hier mit 1% Verzinsung voreingestellt (gesetzliches Minimum aktuell 1.25%).</p>
+                        </div>
+                    )}
+
+                    <div className="bg-slate-50 rounded-lg p-3 grid grid-cols-2 gap-4 text-center border border-slate-100">
+                        <div>
+                            <p className="text-[10px] text-slate-500 font-medium">PK-Kapital bei Tag X</p>
+                            <p className="text-sm font-bold text-slate-900">{formatCurrency(result.finalCapital)}</p>
+                        </div>
+                        <div className="border-l border-slate-200">
+                            <p className="text-[10px] text-slate-500 font-medium">Monatliche PK-Rente</p>
+                            <p className="text-sm font-bold text-indigo-600">{formatCurrency(result.monthlyPension)}</p>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ---------- Kapital-Momentaufnahme (frei wählbares Jahr) ----------
+        const CapitalSnapshotCard = ({ data, snapshotAge, onAgeChange, minAge, maxAge }) => {
+            const clampedAge = Math.min(Math.max(snapshotAge, minAge), maxAge);
+            const snap = data.find(d => d.age === clampedAge) || data[data.length - 1];
+            if (!snap) return null;
+            return (
+                <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200">
+                    <div className="flex justify-between items-center mb-3">
+                        <div>
+                            <h3 className="text-sm font-bold text-slate-900">Kapital-Momentaufnahme</h3>
+                            <p className="text-[11px] text-slate-400">Kapital je Topf zu einem frei wählbaren Jahr (Tag X oder später)</p>
+                        </div>
+                        <span className="text-xs font-bold text-slate-900 bg-slate-100 px-2 py-1 rounded-lg">Alter {clampedAge}</span>
+                    </div>
+                    <input type="range" min={minAge} max={maxAge} value={clampedAge} onChange={e => onAgeChange(Number(e.target.value))} className="w-full mb-3" />
+                    <div className="grid grid-cols-4 gap-2 text-center">
+                        <div><p className="text-[10px] text-slate-500">Topf 1</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot1 }}>{formatCurrency(snap.pot1Balance)}</p></div>
+                        <div><p className="text-[10px] text-slate-500">Topf 2</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot2 }}>{formatCurrency(snap.pot2Balance)}</p></div>
+                        <div><p className="text-[10px] text-slate-500">Topf 3</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot3 }}>{formatCurrency(snap.pot3Balance)}</p></div>
+                        <div className="border-l border-slate-200"><p className="text-[10px] text-slate-500">Total</p><p className="text-xs font-bold text-slate-900">{formatCurrency(snap.totalNominalValue)}</p></div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ---------- Zusammenfassung für den Kunden ----------
+        const CustomerSummaryCard = ({ scenario, data }) => {
+            const monthlyContributions = {
+                pot1: scenario.pot1.monthlySavings,
+                pot2: scenario.pot2.monthlySavings,
+                pot3: scenario.pot3.monthlySavings,
+            };
+            const totalContribution = monthlyContributions.pot1 + monthlyContributions.pot2 + monthlyContributions.pot3;
+            const incomeYear = data.find(d => d.age === scenario.ageTagX + 1);
+
+            return (
+                <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200 space-y-5">
+                    <h3 className="text-sm font-bold text-slate-900">Zusammenfassung für den Kunden</h3>
+
+                    <div>
+                        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Aktuelle monatliche Einzahlungen</p>
+                        <div className="grid grid-cols-4 gap-2 text-center bg-slate-50 rounded-lg p-3 border border-slate-100">
+                            <div><p className="text-[10px] text-slate-500">Topf 1</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot1 }}>{formatCurrency(monthlyContributions.pot1)}</p></div>
+                            <div><p className="text-[10px] text-slate-500">Topf 2</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot2 }}>{formatCurrency(monthlyContributions.pot2)}</p></div>
+                            <div><p className="text-[10px] text-slate-500">Topf 3</p><p className="text-xs font-bold" style={{ color: POT_COLORS.pot3 }}>{formatCurrency(monthlyContributions.pot3)}</p></div>
+                            <div className="border-l border-slate-200"><p className="text-[10px] text-slate-500">Total</p><p className="text-xs font-bold text-slate-900">{formatCurrency(totalContribution)}</p></div>
+                        </div>
+                    </div>
+
+                    {incomeYear && (
+                        <div>
+                            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Einkommen ab Tag X (Alter {scenario.ageTagX + 1})</p>
+                            <div className="space-y-1.5 text-xs">
+                                <div className="flex justify-between"><span className="text-slate-600">AHV-Rente</span><span className="font-semibold text-slate-900">{formatCurrency(incomeYear.monthlyAhvPension)}</span></div>
+                                <div className="flex justify-between"><span className="text-slate-600">PK-Rente</span><span className="font-semibold text-slate-900">{formatCurrency(incomeYear.monthlyPkPension)}</span></div>
+                                <div className="flex justify-between">
+                                    <span className="text-slate-600">Topf 1{!incomeYear.pot1InPayout ? ` (ab Alter ${scenario.pot1.withdrawalStartAge + 1})` : ''}</span>
+                                    <span className="font-semibold" style={{ color: POT_COLORS.pot1 }}>{incomeYear.pot1InPayout ? formatCurrency(scenario.pot1.monthlyPayout) : formatCurrency(0)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-slate-600">Topf 2{!incomeYear.pot2InPayout ? ` (ab Alter ${scenario.pot2.withdrawalStartAge + 1})` : ''}</span>
+                                    <span className="font-semibold" style={{ color: POT_COLORS.pot2 }}>{incomeYear.pot2InPayout ? formatCurrency(scenario.pot2.monthlyPayout) : formatCurrency(0)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-slate-600">Topf 3{!incomeYear.pot3InPayout ? ` (ab Alter ${scenario.pot3.withdrawalStartAge + 1})` : ''}</span>
+                                    <span className="font-semibold" style={{ color: POT_COLORS.pot3 }}>{incomeYear.pot3InPayout ? formatCurrency(scenario.pot3.monthlyPayout) : formatCurrency(0)}</span>
+                                </div>
+                                <div className="h-px bg-slate-200 my-1"></div>
+                                <div className="flex justify-between text-sm font-bold"><span>Total Einkommen</span><span className="text-emerald-600">{formatCurrency(incomeYear.totalMonthlyIncome)}</span></div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        // ---------- Flächen-Kaskaden-Grafik (Chart.js) ----------
+        const CascadeAreaChart = ({ data, scenario }) => {
+            const canvasRef = React.useRef(null);
+            const chartInstanceRef = React.useRef(null);
+
+            React.useEffect(() => {
+                if (!canvasRef.current) return;
+
+                const toPoints = (key) => data.map(d => ({ x: d.age, y: d[key] }));
+
+                const datasets = [
+                    { label: scenario.pot1.name, data: toPoints('pot1Balance'), borderColor: POT_COLORS.pot1, backgroundColor: POT_COLORS.pot1 + '4D', borderWidth: 2, pointRadius: 0, tension: 0.2, fill: true },
+                    { label: scenario.pot2.name, data: toPoints('pot2Balance'), borderColor: POT_COLORS.pot2, backgroundColor: POT_COLORS.pot2 + '4D', borderWidth: 2, pointRadius: 0, tension: 0.2, fill: true },
+                    { label: scenario.pot3.name, data: toPoints('pot3Balance'), borderColor: POT_COLORS.pot3, backgroundColor: POT_COLORS.pot3 + '4D', borderWidth: 2, pointRadius: 0, tension: 0.2, fill: true },
+                    { label: 'Gesamtvermögen', data: toPoints('totalNominalValue'), borderColor: '#1e293b', backgroundColor: 'transparent', borderWidth: 2.5, pointRadius: 0, tension: 0.2, fill: false },
+                ];
+
+                const dataByAge = {};
+                data.forEach(d => { dataByAge[d.age] = d; });
+
+                const tagXLinePlugin = {
+                    id: 'tagXLine',
+                    afterDraw(chart) {
+                        const { ctx, scales } = chart;
+                        if (!scales.x || !scales.y) return;
+                        const xPixel = scales.x.getPixelForValue(scenario.ageTagX);
+                        ctx.save();
+                        ctx.beginPath();
+                        ctx.setLineDash([4, 4]);
+                        ctx.moveTo(xPixel, scales.y.top);
+                        ctx.lineTo(xPixel, scales.y.bottom);
+                        ctx.strokeStyle = '#ef4444';
+                        ctx.lineWidth = 1.5;
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        ctx.fillStyle = '#ef4444';
+                        ctx.font = 'bold 10px sans-serif';
+                        ctx.textAlign = 'center';
+                        ctx.fillText(`Tag X (${scenario.ageTagX} J.)`, xPixel, scales.y.top - 6);
+                        ctx.restore();
+                    }
+                };
+
+                if (chartInstanceRef.current) chartInstanceRef.current.destroy();
+
+                chartInstanceRef.current = new Chart(canvasRef.current.getContext('2d'), {
+                    type: 'line',
+                    data: { datasets },
+                    plugins: [tagXLinePlugin],
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        layout: { padding: { top: 18 } },
+                        interaction: { mode: 'index', intersect: false },
+                        scales: {
+                            x: { type: 'linear', ticks: { color: '#94a3b8', font: { size: 11 } }, grid: { color: '#f1f5f9' } },
+                            y: {
+                                ticks: {
+                                    color: '#94a3b8', font: { size: 11 },
+                                    callback: (val) => {
+                                        if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`;
+                                        if (val >= 1000) return `${(val / 1000).toFixed(0)}k`;
+                                        return val;
+                                    }
+                                },
+                                grid: { color: '#f1f5f9' }
+                            }
+                        },
+                        plugins: {
+                            legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 }, color: '#334155' } },
+                            tooltip: {
+                                backgroundColor: 'white', titleColor: '#0f172a', bodyColor: '#334155',
+                                borderColor: '#e2e8f0', borderWidth: 1, padding: 10,
+                                callbacks: {
+                                    title: (items) => {
+                                        if (!items.length) return '';
+                                        const d = dataByAge[items[0].parsed.x];
+                                        return d ? `Alter: ${d.age} Jahre (Jahr ${d.year})` : '';
+                                    },
+                                    label: (item) => `${item.dataset.label}: ${formatCurrency(item.parsed.y)}`,
+                                    afterBody: (items) => {
+                                        if (!items.length) return [];
+                                        const d = dataByAge[items[0].parsed.x];
+                                        if (!d) return [];
+                                        const lines = ['', `AHV: ${formatCurrency(d.monthlyAhvPension)}`, `PK: ${formatCurrency(d.monthlyPkPension)}`, `Topf-Entnahme: ${formatCurrency(d.monthlyPotPayout)}`, `Total Einkommen: ${formatCurrency(d.totalMonthlyIncome)}`];
+                                        if (d.isPastTagX) lines.push(`Soll-Budget: ${formatCurrency(d.nominalTargetBudget)}`);
+                                        return lines;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+
+                return () => { if (chartInstanceRef.current) { chartInstanceRef.current.destroy(); chartInstanceRef.current = null; } };
+            }, [data, scenario]);
+
+            return (
+                <div className="w-full bg-white p-5 rounded-xl shadow-xs border border-slate-200">
+                    <div className="mb-4">
+                        <h2 className="text-base font-bold text-slate-900">Vermögensentwicklung & Kaskaden-Verlauf</h2>
+                        <p className="text-[11px] text-slate-500">Grün = Topf 1 | Pink = Topf 2 | Blau = Topf 3 | Dunkle Linie = Gesamtvermögen | Rote Hilfslinie = Tag X</p>
+                    </div>
+                    <div className="h-[400px] w-full">
+                        <canvas id="cascade-chart-canvas" ref={canvasRef}></canvas>
+                    </div>
+                </div>
+            );
+        };
+
+        // ---------- Haupt-App ----------
+        const App = () => {
+            const [scenario, setScenario] = React.useState({
+                startAge: 35,
+                maxAge: 85,
+                ageTagX: 65,
+                inflationRate: 1.5,
+                averageAhvSalary: 75000,
+                budget: { housing: 1600, livingCosts: 1300, healthInsurance: 450, leisureTravel: 600, taxesEstimate: 500 },
+                pot1: { name: 'Topf 1', initialCapital: 80000, monthlySavings: 400, interestRateAccumulation: 2.5, withdrawalStartAge: 65, monthlyPayout: 3000, interestRatePayout: 1.5 },
+                pot2: { name: 'Topf 2', initialCapital: 40000, monthlySavings: 250, interestRateAccumulation: 6.0, withdrawalStartAge: 65, monthlyPayout: 1500, interestRatePayout: 4.0 },
+                pot3: { name: 'Topf 3 (Säule 3a)', initialCapital: 65000, monthlySavings: 200, interestRateAccumulation: 4.5, withdrawalStartAge: 65, monthlyPayout: 1200, interestRatePayout: 2.5, taxRate: 6.5 },
+                pk: {
+                    mode: 'calculated',
+                    manual: { projectedCapital: 250000, umwandlungssatz: 6.8 },
+                    calculated: { currentCapital: 80000, annualSalary: 75000, interestRate: 1.0, umwandlungssatz: 6.8 }
+                }
+            });
+
+            const [activeTab, setActiveTab] = React.useState('pot1');
+            const [snapshotAge, setSnapshotAge] = React.useState(65);
+            const [isExporting, setIsExporting] = React.useState(false);
+            const [pdfDownload, setPdfDownload] = React.useState(null);
+
+            const handleBudgetChange = (field, value) => setScenario(prev => ({ ...prev, budget: { ...prev.budget, [field]: value } }));
+            const handlePotFieldChange = (potKey, fieldKey, value) => setScenario(prev => ({ ...prev, [potKey]: { ...prev[potKey], [fieldKey]: value } }));
+            const handleAgeTagXChange = (newTagX) => setScenario(prev => ({
+                ...prev, ageTagX: newTagX,
+                pot1: { ...prev.pot1, withdrawalStartAge: Math.max(prev.pot1.withdrawalStartAge, newTagX) },
+                pot2: { ...prev.pot2, withdrawalStartAge: Math.max(prev.pot2.withdrawalStartAge, newTagX) },
+                pot3: { ...prev.pot3, withdrawalStartAge: Math.max(prev.pot3.withdrawalStartAge, newTagX) }
+            }));
+            const handlePkModeChange = (mode) => setScenario(prev => ({ ...prev, pk: { ...prev.pk, mode } }));
+            const handlePkManualChange = (field, value) => setScenario(prev => ({ ...prev, pk: { ...prev.pk, manual: { ...prev.pk.manual, [field]: value } } }));
+            const handlePkCalculatedChange = (field, value) => setScenario(prev => ({ ...prev, pk: { ...prev.pk, calculated: { ...prev.pk.calculated, [field]: value } } }));
+
+            const pkResult = scenario.pk.mode === 'manual'
+                ? { finalCapital: scenario.pk.manual.projectedCapital, monthlyPension: Math.round(scenario.pk.manual.projectedCapital * (scenario.pk.manual.umwandlungssatz / 100) / 12) }
+                : calculatePkLegalMinimum({
+                    startAge: scenario.startAge, ageTagX: scenario.ageTagX,
+                    currentCapital: scenario.pk.calculated.currentCapital, annualSalary: scenario.pk.calculated.annualSalary,
+                    interestRate: scenario.pk.calculated.interestRate, umwandlungssatz: scenario.pk.calculated.umwandlungssatz
+                });
+
+            const chartData = calculateCascadeScenario({ ...scenario, pkMonthlyPension: pkResult.monthlyPension });
+            const currentPot = scenario[activeTab];
+
+            const handleExportPdf = () => {
+                if (isExporting) return;
+                setIsExporting(true);
+                // kurze Verzögerung, damit der Button-Text "Wird exportiert…" sichtbar wird, bevor die Arbeit läuft
+                setTimeout(() => {
+                    try {
+                        const { jsPDF } = window.jspdf;
+                        const pdf = new jsPDF('p', 'mm', 'a4');
+                        const pageWidth = pdf.internal.pageSize.getWidth();
+                        const pageHeight = pdf.internal.pageSize.getHeight();
+                        const margin = 15;
+                        let y = margin;
+
+                        const checkPageBreak = (needed = 20) => {
+                            if (y + needed > pageHeight - margin) {
+                                pdf.addPage();
+                                y = margin;
+                            }
+                        };
+                        const addSectionHeader = (text) => {
+                            checkPageBreak(16);
+                            y += 4;
+                            pdf.setFont('helvetica', 'bold');
+                            pdf.setFontSize(11);
+                            pdf.setTextColor(15, 23, 42);
+                            pdf.text(text, margin, y);
+                            y += 2;
+                            pdf.setDrawColor(226, 232, 240);
+                            pdf.line(margin, y, pageWidth - margin, y);
+                            y += 6;
+                        };
+                        const addRow = (label, value) => {
+                            checkPageBreak(8);
+                            pdf.setFont('helvetica', 'normal');
+                            pdf.setFontSize(9.5);
+                            pdf.setTextColor(71, 85, 105);
+                            pdf.text(label, margin, y);
+                            pdf.setFont('helvetica', 'bold');
+                            pdf.setTextColor(15, 23, 42);
+                            pdf.text(String(value), pageWidth - margin, y, { align: 'right' });
+                            y += 6.5;
+                        };
+
+                        // Kopfzeile
+                        pdf.setFont('helvetica', 'bold');
+                        pdf.setFontSize(16);
+                        pdf.setTextColor(15, 23, 42);
+                        pdf.text('Multitopf-Kaskaden-Planer – Zusammenfassung', margin, y);
+                        y += 6;
+                        pdf.setFont('helvetica', 'normal');
+                        pdf.setFontSize(9);
+                        pdf.setTextColor(100, 116, 139);
+                        pdf.text(`Erstellt am ${new Date().toLocaleDateString('de-CH')}  |  Aktuelles Alter: ${scenario.startAge} J.  |  Tag X: ${scenario.ageTagX} J.`, margin, y);
+                        y += 8;
+
+                        const retirementYearData = chartData.find(d => d.age === scenario.ageTagX + 1);
+                        const totalBudget = scenario.budget.housing + scenario.budget.livingCosts + scenario.budget.healthInsurance + scenario.budget.leisureTravel + scenario.budget.taxesEstimate;
+
+                        // 1. Budget-Kosten im Detail
+                        addSectionHeader('1. Budget-Kosten im Detail');
+                        addRow('Wohnen (Miete / Hypothek, NK)', formatCurrency(scenario.budget.housing));
+                        addRow('Lebenshaltung (Essen, Auto, Alltag)', formatCurrency(scenario.budget.livingCosts));
+                        addRow('Gesundheit (Krankenkasse & Arzt)', formatCurrency(scenario.budget.healthInsurance));
+                        addRow('Freizeit, Reisen & Hobbys', formatCurrency(scenario.budget.leisureTravel));
+                        addRow('Geschätzte Steuern im Alter', formatCurrency(scenario.budget.taxesEstimate));
+                        addRow('Total Wunschbudget / Monat', formatCurrency(totalBudget));
+
+                        // 2. Ausgaben bei allen Töpfen
+                        addSectionHeader('2. Ausgaben bei allen Töpfen (aktuelle monatliche Einzahlungen)');
+                        addRow(scenario.pot1.name, formatCurrency(scenario.pot1.monthlySavings));
+                        addRow(scenario.pot2.name, formatCurrency(scenario.pot2.monthlySavings));
+                        addRow(scenario.pot3.name, formatCurrency(scenario.pot3.monthlySavings));
+                        addRow('Total Einzahlungen / Monat', formatCurrency(scenario.pot1.monthlySavings + scenario.pot2.monthlySavings + scenario.pot3.monthlySavings));
+
+                        // 3. Einkommen am Tag X
+                        if (retirementYearData) {
+                            addSectionHeader(`3. Einkommen am Tag X (Alter ${scenario.ageTagX + 1})`);
+                            addRow('AHV-Rente', formatCurrency(retirementYearData.monthlyAhvPension));
+                            addRow('PK-Rente', formatCurrency(retirementYearData.monthlyPkPension));
+                            addRow(scenario.pot1.name + (!retirementYearData.pot1InPayout ? ` (ab Alter ${scenario.pot1.withdrawalStartAge + 1})` : ''), retirementYearData.pot1InPayout ? formatCurrency(scenario.pot1.monthlyPayout) : formatCurrency(0));
+                            addRow(scenario.pot2.name + (!retirementYearData.pot2InPayout ? ` (ab Alter ${scenario.pot2.withdrawalStartAge + 1})` : ''), retirementYearData.pot2InPayout ? formatCurrency(scenario.pot2.monthlyPayout) : formatCurrency(0));
+                            addRow(scenario.pot3.name + (!retirementYearData.pot3InPayout ? ` (ab Alter ${scenario.pot3.withdrawalStartAge + 1})` : ''), retirementYearData.pot3InPayout ? formatCurrency(scenario.pot3.monthlyPayout) : formatCurrency(0));
+                            addRow('Total Einkommen / Monat', formatCurrency(retirementYearData.totalMonthlyIncome));
+                            addRow(retirementYearData.budgetSurplusDeficit >= 0 ? 'Überschuss / Monat' : 'Fehlbetrag / Monat', formatCurrency(retirementYearData.budgetSurplusDeficit));
+                            addRow('Deckungsgrad', `${retirementYearData.coverageRatio}%`);
+                        }
+
+                        // 4. Grafik: Aufbau und Entnahme
+                        const canvasEl = document.getElementById('cascade-chart-canvas');
+                        if (canvasEl && canvasEl.width > 0) {
+                            addSectionHeader('4. Grafik: Aufbau und Entnahme');
+                            const chartImg = canvasEl.toDataURL('image/png', 1.0);
+                            const imgWidth = pageWidth - margin * 2;
+                            const imgHeight = imgWidth * (canvasEl.height / canvasEl.width);
+                            checkPageBreak(imgHeight + 10);
+                            pdf.addImage(chartImg, 'PNG', margin, y, imgWidth, imgHeight);
+                            y += imgHeight + 8;
+                        }
+
+                        const fileName = 'Multitopf-Kaskaden-Planer.pdf';
+                        const blob = pdf.output('blob');
+                        const url = URL.createObjectURL(blob);
+
+                        // vorherigen Fallback-Link aufräumen
+                        setPdfDownload(prev => {
+                            if (prev && prev.url) URL.revokeObjectURL(prev.url);
+                            return null;
+                        });
+
+                        // PDF direkt in neuem Tab öffnen (braucht nur Popup-, keine Download-Rechte)
+                        const opened = window.open(url, '_blank');
+
+                        // sichtbarer Fallback-Link, falls der Browser das Popup blockiert hat
+                        setPdfDownload({ url, fileName, popupBlocked: !opened });
+                    } catch (err) {
+                        console.error('PDF-Export fehlgeschlagen:', err);
+                        alert('Der PDF-Export ist leider fehlgeschlagen: ' + err.message);
+                    } finally {
+                        setIsExporting(false);
+                    }
+                }, 50);
+            };
+
+            return (
+                <div className="max-w-7xl mx-auto p-4 md:p-6 space-y-6">
+                    {/* Header Banner */}
+                    <div className="bg-slate-900 text-white p-6 rounded-2xl shadow-xs flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                        <div>
+                            <h1 className="text-xl font-black tracking-tight">Schweizer Multitopf-Kaskaden-Planer v4.0</h1>
+                            <p className="text-slate-400 text-xs mt-1">AHV, Pensionskasse und 3 Vorsorge-Töpfe mit individuellen Aufbau- & Entnahmeplänen.</p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                            <button onClick={handleExportPdf} disabled={isExporting}
+                                className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${isExporting ? 'bg-slate-700 text-slate-400 cursor-not-allowed' : 'bg-emerald-500 text-white hover:bg-emerald-400'}`}>
+                                {isExporting ? 'Wird exportiert…' : '⬇ Als PDF exportieren'}
+                            </button>
+                            {pdfDownload && (
+                                <a href={pdfDownload.url} target="_blank" rel="noopener noreferrer"
+                                    className="px-4 py-2 rounded-xl text-xs font-bold bg-white text-slate-900 hover:bg-slate-100 transition-all animate-pulse">
+                                    PDF öffnen (neuer Tab)
+                                </a>
+                            )}
+                            <div className="bg-slate-800 px-4 py-2 rounded-xl text-xs border border-slate-700">
+                                Status: <span className="text-emerald-400 font-bold">Lauffähiges UI bereit</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+                        {/* LEFT COLUMN */}
+                        <div className="lg:col-span-5 space-y-6">
+
+                            <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200 space-y-4">
+                                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Globale System-Parameter</h3>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-medium text-slate-500 mb-1">Aktuelles Alter ({scenario.startAge} J.)</label>
+                                        <input type="range" min={20} max={64} value={scenario.startAge} onChange={e => setScenario(p => ({ ...p, startAge: Number(e.target.value) }))} className="w-full" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-medium text-slate-500 mb-1">Max. Alter ({scenario.maxAge} J.)</label>
+                                        <input type="range" min={70} max={100} value={scenario.maxAge} onChange={e => setScenario(p => ({ ...p, maxAge: Number(e.target.value) }))} className="w-full" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-medium text-slate-500 mb-1">Tag X - Pensionierung ({scenario.ageTagX} J.)</label>
+                                        <input type="range" min={60} max={70} value={scenario.ageTagX} onChange={e => handleAgeTagXChange(Number(e.target.value))} className="w-full" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-medium text-slate-500 mb-1">Teuerung / Inflation ({scenario.inflationRate} %)</label>
+                                        <input type="range" min={0} max={5} step={0.1} value={scenario.inflationRate} onChange={e => setScenario(p => ({ ...p, inflationRate: Number(e.target.value) }))} className="w-full" />
+                                    </div>
+                                </div>
+                                <div className="pt-3 border-t border-slate-100">
+                                    <div className="flex justify-between text-xs font-medium text-slate-600 mb-1">
+                                        <span>Massgeblicher AHV-Durchschnittslohn:</span>
+                                        <span className="font-bold text-slate-900">{formatCurrency(scenario.averageAhvSalary)}</span>
+                                    </div>
+                                    <input type="range" min={15000} max={120000} step={1000} value={scenario.averageAhvSalary} onChange={e => setScenario(p => ({ ...p, averageAhvSalary: Number(e.target.value) }))} className="w-full" />
+                                    <span className="text-[10px] text-slate-400 block mt-0.5">Berechnet automatisch die Altersrente nach Skala 44 für das Jahr 2026.</span>
+                                </div>
+                            </div>
+
+                            <BudgetPlanner budget={scenario.budget} onChange={handleBudgetChange} />
+
+                            <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200">
+                                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">1. + 2. Töpfe konfigurieren</h3>
+                                <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium mb-4">
+                                    {['pot1', 'pot2', 'pot3'].map((pKey, idx) => (
+                                        <button key={pKey} onClick={() => setActiveTab(pKey)}
+                                            className={`py-1.5 px-1 rounded-md text-center transition-all cursor-pointer ${activeTab === pKey ? 'bg-white shadow-xs font-bold text-slate-900' : 'text-slate-500 hover:text-slate-900'}`}>
+                                            Topf {idx + 1}
+                                        </button>
+                                    ))}
+                                </div>
+
+                                <div className="space-y-4">
+                                    <div>
+                                        <label className="block text-xs font-medium text-slate-600 mb-1">Name des Topfes</label>
+                                        <input type="text" value={currentPot.name} onChange={e => handlePotFieldChange(activeTab, 'name', e.target.value)}
+                                            className="w-full text-xs p-2 border border-slate-200 rounded-lg focus:outline-slate-400 font-semibold" />
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-xs font-medium text-slate-500 mb-1">Startkapital</label>
+                                            <div className="text-xs font-bold text-slate-800 mb-0.5">{formatCurrency(currentPot.initialCapital)}</div>
+                                            <input type="range" min={0} max={500000} step={2500} value={currentPot.initialCapital} onChange={e => handlePotFieldChange(activeTab, 'initialCapital', Number(e.target.value))} className="w-full" />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-medium text-slate-500 mb-1">Monatliche Sparrate</label>
+                                            <div className="text-xs font-bold text-slate-800 mb-0.5">{formatCurrency(currentPot.monthlySavings)}</div>
+                                            <input type="range" min={0} max={2000} step={50} value={currentPot.monthlySavings} onChange={e => handlePotFieldChange(activeTab, 'monthlySavings', Number(e.target.value))} className="w-full" />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-50">
+                                        <div>
+                                            <label className="block text-xs font-medium text-slate-500 mb-1">Rendite Aufbau-Phase</label>
+                                            <div className="text-xs font-bold text-slate-800 mb-0.5">{currentPot.interestRateAccumulation}%</div>
+                                            <input type="range" min={0} max={10} step={0.1} value={currentPot.interestRateAccumulation} onChange={e => handlePotFieldChange(activeTab, 'interestRateAccumulation', Number(e.target.value))} className="w-full" />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-medium text-slate-500 mb-1">Beginn Entnahme (Alter)</label>
+                                            <div className="text-xs font-bold text-slate-800 mb-0.5">{currentPot.withdrawalStartAge} J.</div>
+                                            <input type="range" min={scenario.ageTagX} max={scenario.maxAge} value={currentPot.withdrawalStartAge} onChange={e => handlePotFieldChange(activeTab, 'withdrawalStartAge', Number(e.target.value))} className="w-full" />
+                                        </div>
+                                    </div>
+
+                                    <div className="pt-3 border-t border-slate-100">
+                                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">Einstellungen für Entnahmephase</p>
+                                        <div className="grid grid-cols-2 gap-4">
+                                            <div>
+                                                <label className="block text-xs font-medium text-slate-500 mb-1">Monatliche Auszahlung</label>
+                                                <div className="text-xs font-bold text-slate-800 mb-0.5">{formatCurrency(currentPot.monthlyPayout)}</div>
+                                                <input type="range" min={500} max={6000} step={100} value={currentPot.monthlyPayout} onChange={e => handlePotFieldChange(activeTab, 'monthlyPayout', Number(e.target.value))} className="w-full" />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-medium text-slate-500 mb-1">Rendite Entnahme-Phase</label>
+                                                <div className="text-xs font-bold text-slate-800 mb-0.5">{currentPot.interestRatePayout}%</div>
+                                                <input type="range" min={0} max={8} step={0.1} value={currentPot.interestRatePayout} onChange={e => handlePotFieldChange(activeTab, 'interestRatePayout', Number(e.target.value))} className="w-full" />
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {activeTab === 'pot3' && (
+                                        <div className="pt-3 border-t border-slate-100">
+                                            <label className="block text-xs font-medium text-slate-500 mb-1">Kapitalbezugssteuer (einmalig bei Auszahlungsbeginn)</label>
+                                            <div className="text-xs font-bold text-slate-800 mb-0.5">{scenario.pot3.taxRate}%</div>
+                                            <input type="range" min={0} max={25} step={0.1} value={scenario.pot3.taxRate} onChange={e => handlePotFieldChange('pot3', 'taxRate', Number(e.target.value))} className="w-full" />
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            <PensionskasseCard pk={scenario.pk} onModeChange={handlePkModeChange} onManualChange={handlePkManualChange} onCalculatedChange={handlePkCalculatedChange} result={pkResult} />
+
+                            <CapitalSnapshotCard data={chartData} snapshotAge={snapshotAge} onAgeChange={setSnapshotAge} minAge={scenario.ageTagX} maxAge={scenario.maxAge} />
+                        </div>
+
+                        {/* RIGHT COLUMN */}
+                        <div className="lg:col-span-7 space-y-6">
+                            <BudgetStatusCard data={chartData} ageTagX={scenario.ageTagX} />
+                            <CascadeAreaChart data={chartData} scenario={scenario} />
+                            <CustomerSummaryCard scenario={scenario} data={chartData} />
+
+                            <div className="bg-slate-100 p-4 rounded-xl border border-slate-200 text-xs text-slate-600 space-y-2">
+                                <h4 className="font-bold text-slate-900">Bedienungsanleitung & mathematische Logik:</h4>
+                                <ul className="list-disc pl-4 space-y-1">
+                                    <li><b>Individuelle Entnahme:</b> Jeder Topf hat sein eigenes "Beginn Entnahme"-Alter (Tag X oder später). Bis dahin wird weiter gespart und verzinst – auch über Tag X hinaus.</li>
+                                    <li><b>Kaskaden-Effekt:</b> Fällt ein Topf auf 0 CHF, springt automatisch der nächste Topf (1→2→3) vorzeitig in die Entnahmephase, auch wenn sein eigenes Startalter noch nicht erreicht ist.</li>
+                                    <li><b>Kapitalbezugssteuer:</b> Nur bei Topf 3 wird einmalig beim Start der Entnahme eine Kapitalbezugssteuer abgezogen. Laufende Steuern gibt es bei keinem Topf mehr.</li>
+                                    <li><b>Pensionskasse:</b> Entweder eigene PK-Auszugs-Werte eintragen, oder automatisch nach dem gesetzlichen BVG-Minimum berechnen lassen.</li>
+                                    <li><b>Kapital-Momentaufnahme:</b> Zeigt das Kapital jedes Topfes zu einem frei wählbaren Jahr ab Tag X.</li>
+                                </ul>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
